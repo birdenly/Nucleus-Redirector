@@ -44,7 +44,7 @@ jobs:
           cmd /c build.bat
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package release files
+      - name: Package release ZIP
         run: |
           $stage = 'dist/stage'
           New-Item -ItemType Directory -Path "$stage/x64", "$stage/x86" -Force | Out-Null
@@ -53,32 +53,14 @@ jobs:
           Copy-Item -LiteralPath 'bin/x86/NucleusRedirector.asi' -Destination "$stage/x86/NucleusRedirector.asi" -Force
           Copy-Item -LiteralPath 'NucleusRedirector.txt' -Destination "$stage/NucleusRedirector.txt" -Force
 
-          # Convenience named copies for direct download
-          Copy-Item -LiteralPath 'bin/x64/NucleusRedirector.asi' -Destination 'dist/NucleusRedirector64.asi' -Force
-          Copy-Item -LiteralPath 'bin/x86/NucleusRedirector.asi' -Destination 'dist/NucleusRedirector32.asi' -Force
-
           $zipPath = 'dist/Nucleus-Redirector.zip'
           if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
 
-          $hashes = @(
-            'dist/Nucleus-Redirector.zip',
-            'dist/NucleusRedirector64.asi',
-            'dist/NucleusRedirector32.asi'
-          ) | ForEach-Object {
-            $h = Get-FileHash -LiteralPath $_ -Algorithm SHA256
-            "$($h.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_)"
-          }
-          Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Value $hashes -Encoding UTF8
-
       - uses: actions/upload-artifact@v4
         with:
           name: Nucleus-Redirector
-          path: |
-            dist/Nucleus-Redirector.zip
-            dist/NucleusRedirector64.asi
-            dist/NucleusRedirector32.asi
-            dist/SHA256SUMS.txt
+          path: dist/Nucleus-Redirector.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -89,11 +71,7 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
           name: ${{ startsWith(github.ref, 'refs/tags/') && format('Nucleus Redirector {0}', github.ref_name) || 'Nucleus Redirector (Latest Build)' }}
           target_commitish: ${{ github.sha }}
-          files: |
-            dist/Nucleus-Redirector.zip
-            dist/NucleusRedirector64.asi
-            dist/NucleusRedirector32.asi
-            dist/SHA256SUMS.txt
+          files: dist/Nucleus-Redirector.zip
           body: ${{ startsWith(github.ref, 'refs/tags/') && '' || format('Automated build from commit `{0}` on `main`.', github.sha) }}
           generate_release_notes: ${{ startsWith(github.ref, 'refs/tags/') }}
           prerelease: false
