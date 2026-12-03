@@ -18,9 +18,9 @@
 
 ## Installation
 
-1. Select the binary matching your game's architecture:
-   - 64-bit games: `bin\x64\NucleusRedirector.asi`
-   - 32-bit games: `bin\x86\NucleusRedirector.asi`
+1. Download the files at [releases](https://github.com/birdenly/Nucleus-Redirector/releases/tag/latest). Select the binary matching your game's architecture:
+   - 64-bit games: `x64\NucleusRedirector.asi`
+   - 32-bit games: `x86\NucleusRedirector.asi`
 2. Place `NucleusRedirector.asi` and `NucleusRedirector.txt` alongside the main `.exe`.
 3. Install [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader):
    - Place the ASI Loader DLL in the same folder, renamed to a DLL loaded by the game (e.g. `dinput8.dll`, `dsound.dll`, etc.).
