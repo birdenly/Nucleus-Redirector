@@ -8,11 +8,11 @@
 
 - **DNS Redirection:** Intercepts Winsock name resolution APIs (`GetAddrInfoW`, `getaddrinfo`, `GetAddrInfoExW`, `GetAddrInfoExA`, `gethostbyname`) via **MinHook**.
 - **IP & Port Redirection:** Intercepts Winsock socket APIs (`connect`, `WSAConnect`, `sendto`, `WSASendTo`) to support direct IPv4 rules, IPv4-mapped IPv6 sockets, and optional port remapping.
-- **Simple `.txt` Configuration:** Reads `NucleusRedirector.txt` from the same folder as the `.asi` plugin using `source[:port]|target[:port]` rules.
+- **Simple `.txt` Configuration:** Reads `NucleusRedirector.txt` from the same folder as the `.asi` plugin using strict `source[:port]|target[:port]` rules. Shows an error pop-up if the file is missing or has any syntax error.
 - **Wildcard Subdomains:** Supports wildcard rules like `*.photonengine.com|$LAN_IP`.
 - **Automatic LAN IP Token:** Use `$LAN_IP` (or `$LOCAL_IP`) as a target to automatically detect your active network adapter with a gateway.
 - **Secondary Process Filtering:** Automatically ignores crash reporter executables (`UnityCrashHandler*.exe`, `CrashReport*.exe`) to avoid redundant hooks and log spam.
-- **Detailed Logging:** Writes runtime diagnostics to `NucleusRedirector.log`.
+- **Clean Per-Run Logging:** Recreates `NucleusRedirector.log` on every launch and logs each successful redirection once (no duplicate spam).
 
 ---
 
@@ -30,21 +30,13 @@
 
 ## Configuration (`NucleusRedirector.txt`)
 
-Each non-empty line defines a redirection rule in the format `source[:port]|target[:port]`. Lines starting with `#` are treated as comments.
+Each non-empty line must follow `source[:port]|target[:port]` with no spaces or comments:
 
 ```txt
-# Redirect domain to localhost (preserves original port)
 google.com|127.0.0.1
-
-# Redirect Photon domains to this PC's LAN IP (replaces Luxon-Helper)
 ns.photonengine.com|$LAN_IP
-ns.exitgames.com|$LAN_IP
 *.photonengine.io|$LAN_IP
-
-# Redirect a hardcoded IPv4 address
 185.12.34.56|127.0.0.1
-
-# Optional port remapping (target only, or both source and target)
 api.mygame.com|127.0.0.1:8080
 api.mygame.com:443|127.0.0.1:8443
 185.12.34.56:7777|127.0.0.1:7778

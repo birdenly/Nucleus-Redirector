@@ -34,6 +34,6 @@ cl /nologo /LD /O2 /MT /EHsc /std:c++17 /W3 /DNDEBUG /DUNICODE /D_UNICODE ^
    "%ROOT%src\NucleusRedirector.cpp" ^
    "%MH%\src\hook.c" "%MH%\src\buffer.c" "%MH%\src\trampoline.c" "%HDE%" ^
    /Fe"%OUT%\NucleusRedirector.asi" ^
-   /link /DLL ws2_32.lib iphlpapi.lib || exit /b 1
+   /link /DLL ws2_32.lib iphlpapi.lib user32.lib || exit /b 1
 endlocal
 exit /b 0

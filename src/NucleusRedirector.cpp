@@ -4,15 +4,6 @@
 //
 // Rule syntax (one per line in NucleusRedirector.txt):
 //   source[:port]|target[:port]
-//
-// Examples:
-//   ns.photonengine.com|$LAN_IP
-//   *.photonengine.com|$LAN_IP
-//   google.com|127.0.0.1
-//   185.12.34.56|127.0.0.1
-//   api.mygame.com|127.0.0.1:8080
-//   api.mygame.com:443|127.0.0.1:8443
-//   185.12.34.56:7777|127.0.0.1:7778
 
 #define WIN32_LEAN_AND_MEAN
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
@@ -25,18 +16,19 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
-#include <algorithm>
 #include <cctype>
 
 #include "MinHook.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "user32.lib")
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -62,7 +54,6 @@ struct RedirectRule
     uint32_t       srcAddr    = 0; // network byte order (if isIp)
     uint16_t       srcPort    = 0; // host byte order; 0 = any port
 
-    std::string    dstRaw;        // raw target string before resolution
     std::string    dstIp;         // resolved IPv4 string
     uint32_t       dstAddr    = 0; // network byte order
     uint16_t       dstPort    = 0; // host byte order; 0 = keep original port
@@ -87,10 +78,13 @@ static std::wstring g_logPath;
 static HANDLE                    g_configReady = nullptr;
 static std::vector<RedirectRule> g_rules;
 
-static SRWLOCK                                g_synthLock = SRWLOCK_INIT;
-static std::unordered_map<std::string, uint32_t> g_hostToSynth; // hostname -> net-order IPv4
-static std::unordered_map<uint32_t, SynthEntry>  g_synthToHost; // net-order IPv4 -> SynthEntry
-static uint16_t                                  g_nextSynthId = 1; // 1..65534
+static SRWLOCK                                   g_synthLock = SRWLOCK_INIT;
+static std::unordered_map<std::string, uint32_t> g_hostToSynth;
+static std::unordered_map<uint32_t, SynthEntry>  g_synthToHost;
+static uint16_t                                  g_nextSynthId = 1;
+
+static SRWLOCK                         g_logDedupLock = SRWLOCK_INIT;
+static std::unordered_set<std::string> g_loggedRedirects;
 
 // Originals - DNS
 typedef INT (WSAAPI* GetAddrInfoW_t)(PCWSTR, PCWSTR, const ADDRINFOW*, PADDRINFOW*);
@@ -155,26 +149,23 @@ static std::wstring FileNameOf(const std::wstring& path)
     return p == std::wstring::npos ? path : path.substr(p + 1);
 }
 
-static std::string Trim(const std::string& s)
-{
-    size_t start = 0;
-    while (start < s.size() && std::isspace((unsigned char)s[start])) ++start;
-    size_t end = s.size();
-    while (end > start && std::isspace((unsigned char)s[end - 1])) --end;
-    return s.substr(start, end - start);
-}
-
 static std::string ToLower(std::string s)
 {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
     return s;
 }
 
+static std::string StripCR(std::string s)
+{
+    if (!s.empty() && s.back() == '\r') s.pop_back();
+    return s;
+}
+
 static std::string NormalizeHost(const char* name)
 {
     if (!name) return {};
-    std::string s = ToLower(Trim(name));
-    while (!s.empty() && s.back() == '.') s.pop_back(); // FQDN trailing dot
+    std::string s = ToLower(name);
+    while (!s.empty() && s.back() == '.') s.pop_back();
     return s;
 }
 
@@ -201,13 +192,18 @@ static std::string FormatIPv4(uint32_t netOrder)
 static bool ParseHostPort(const std::string& input, std::string& outHost, uint16_t& outPort)
 {
     outPort = 0;
-    std::string s = Trim(input);
-    if (s.empty()) return false;
+    if (input.empty()) return false;
 
-    size_t colon = s.rfind(':');
+    // Disallow whitespace inside entries
+    for (char c : input)
+    {
+        if (std::isspace((unsigned char)c)) return false;
+    }
+
+    size_t colon = input.rfind(':');
     if (colon != std::string::npos)
     {
-        std::string portStr = Trim(s.substr(colon + 1));
+        std::string portStr = input.substr(colon + 1);
         if (portStr.empty()) return false;
         unsigned long val = 0;
         for (char c : portStr)
@@ -218,11 +214,11 @@ static bool ParseHostPort(const std::string& input, std::string& outHost, uint16
         }
         if (val == 0) return false;
         outPort = (uint16_t)val;
-        outHost = Trim(s.substr(0, colon));
+        outHost = input.substr(0, colon);
     }
     else
     {
-        outHost = s;
+        outHost = input;
     }
 
     while (!outHost.empty() && outHost.back() == '.') outHost.pop_back();
@@ -231,6 +227,8 @@ static bool ParseHostPort(const std::string& input, std::string& outHost, uint16
 
 static void Log(const char* fmt, ...)
 {
+    DWORD savedErr = GetLastError();
+
     char msg[2048];
     va_list va;
     va_start(va, fmt);
@@ -242,14 +240,40 @@ static void Log(const char* fmt, ...)
     char line[2300];
     int len = snprintf(line, sizeof(line), "[%02d:%02d:%02d.%03d] %s\r\n",
                        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
-    if (len <= 0) return;
+    if (len > 0)
+    {
+        HANDLE h = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            DWORD written = 0;
+            WriteFile(h, line, (DWORD)strlen(line), &written, nullptr);
+            CloseHandle(h);
+        }
+    }
 
-    HANDLE h = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(h, line, (DWORD)strlen(line), &written, nullptr);
-    CloseHandle(h);
+    SetLastError(savedErr);
+}
+
+// Logs a successful redirect only once per unique "from -> to" mapping.
+static void LogRedirectOnce(const std::string& from, const std::string& to)
+{
+    std::string key = from + " -> " + to;
+    bool isNew = false;
+
+    AcquireSRWLockExclusive(&g_logDedupLock);
+    isNew = g_loggedRedirects.insert(key).second;
+    ReleaseSRWLockExclusive(&g_logDedupLock);
+
+    if (isNew)
+        Log("[Redirect] %s", key.c_str());
+}
+
+static void ShowErrorPopup(const std::string& message)
+{
+    Log("ERROR: %s", message.c_str());
+    MessageBoxW(nullptr, Widen(message).c_str(), L"Nucleus-Redirector",
+                MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
 }
 
 static void EnsureConfigReady()
@@ -287,7 +311,6 @@ static std::string GetLocalLanIp()
             inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip));
             if (strncmp(ip, "127.", 4) == 0 || strncmp(ip, "169.254.", 8) == 0) continue;
 
-            Log("Adapter: %s -> %s%s", Narrow(a->FriendlyName).c_str(), ip, a->FirstGatewayAddress ? " (gateway)" : "");
             if (a->FirstGatewayAddress && withGateway.empty()) withGateway = ip;
             if (anyIp.empty()) anyIp = ip;
         }
@@ -322,14 +345,14 @@ static bool ResolveHostToIPv4(const std::string& host, uint32_t& outNetOrder, st
 // Config Loader (NucleusRedirector.txt)
 // ---------------------------------------------------------------------------
 
-static void LoadConfig()
+static bool LoadConfig(std::string& outError)
 {
     HANDLE h = CreateFileW(g_configPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE)
     {
-        Log("Config not found: %s (redirection disabled)", Narrow(g_configPath).c_str());
-        return;
+        outError = "Could not open NucleusRedirector.txt:\n" + Narrow(g_configPath);
+        return false;
     }
 
     LARGE_INTEGER liSize = {};
@@ -337,27 +360,24 @@ static void LoadConfig()
     if (liSize.QuadPart <= 0 || liSize.QuadPart > 10 * 1024 * 1024)
     {
         CloseHandle(h);
-        Log("Config is empty or too large: %s", Narrow(g_configPath).c_str());
-        return;
+        outError = "NucleusRedirector.txt is empty or invalid:\n" + Narrow(g_configPath);
+        return false;
     }
 
     std::string content((size_t)liSize.QuadPart, '\0');
     DWORD bytesRead = 0;
-    ReadFile(h, &content[0], (DWORD)content.size(), &bytesRead, nullptr);
+    if (!ReadFile(h, &content[0], (DWORD)content.size(), &bytesRead, nullptr))
+    {
+        CloseHandle(h);
+        outError = "Failed to read NucleusRedirector.txt.";
+        return false;
+    }
     CloseHandle(h);
     content.resize(bytesRead);
 
-    // Strip UTF-8 BOM if present
-    if (content.size() >= 3 &&
-        (unsigned char)content[0] == 0xEF &&
-        (unsigned char)content[1] == 0xBB &&
-        (unsigned char)content[2] == 0xBF)
-    {
-        content.erase(0, 3);
-    }
-
     std::string cachedLanIp;
     bool lanIpChecked = false;
+    std::vector<RedirectRule> parsed;
 
     size_t pos = 0;
     int lineNum = 0;
@@ -368,42 +388,37 @@ static void LoadConfig()
         pos = (nl == std::string::npos) ? content.size() + 1 : nl + 1;
         ++lineNum;
 
-        // Strip comments starting with '#'
-        size_t hash = line.find('#');
-        if (hash != std::string::npos) line.erase(hash);
-
-        line = Trim(line);
+        line = StripCR(line);
         if (line.empty()) continue;
 
         size_t sep = line.find('|');
-        if (sep == std::string::npos)
+        if (sep == std::string::npos || line.find('|', sep + 1) != std::string::npos)
         {
-            Log("Line %d ignored (missing '|'): %s", lineNum, line.c_str());
-            continue;
+            outError = "Parse error in NucleusRedirector.txt on line " + std::to_string(lineNum) +
+                       ":\n\"" + line + "\"\n\nExpected format: source[:port]|target[:port]";
+            return false;
         }
 
-        std::string left = Trim(line.substr(0, sep));
-        // Tolerate accidental double pipe (e.g. IP2||127.0.0.1)
-        size_t rightStart = sep + 1;
-        while (rightStart < line.size() && line[rightStart] == '|') ++rightStart;
-        std::string right = Trim(line.substr(rightStart));
+        std::string left  = line.substr(0, sep);
+        std::string right = line.substr(sep + 1);
 
         RedirectRule rule;
         std::string srcHostRaw;
         if (!ParseHostPort(left, srcHostRaw, rule.srcPort))
         {
-            Log("Line %d ignored (invalid source): %s", lineNum, left.c_str());
-            continue;
+            outError = "Parse error in NucleusRedirector.txt on line " + std::to_string(lineNum) +
+                       ":\nInvalid source \"" + left + "\".";
+            return false;
         }
 
         std::string dstHostRaw;
         if (!ParseHostPort(right, dstHostRaw, rule.dstPort))
         {
-            Log("Line %d ignored (invalid target): %s", lineNum, right.c_str());
-            continue;
+            outError = "Parse error in NucleusRedirector.txt on line " + std::to_string(lineNum) +
+                       ":\nInvalid target \"" + right + "\".";
+            return false;
         }
 
-        // Source classification
         uint32_t srcAddr = 0;
         if (ParseIPv4(srcHostRaw, srcAddr))
         {
@@ -417,7 +432,7 @@ static void LoadConfig()
             if (lower.size() > 2 && lower[0] == '*' && lower[1] == '.')
             {
                 rule.isWildcard = true;
-                rule.srcHost = lower.substr(1); // keeps leading '.', e.g. ".photonengine.com"
+                rule.srcHost = lower.substr(1); // keeps leading '.'
             }
             else
             {
@@ -425,8 +440,6 @@ static void LoadConfig()
             }
         }
 
-        // Target resolution ($LAN_IP / $LOCAL_IP / IPv4 / hostname)
-        rule.dstRaw = dstHostRaw;
         std::string dstTarget = dstHostRaw;
         if (_stricmp(dstTarget.c_str(), "$LAN_IP") == 0 ||
             _stricmp(dstTarget.c_str(), "$LOCAL_IP") == 0)
@@ -435,30 +448,29 @@ static void LoadConfig()
             {
                 cachedLanIp = GetLocalLanIp();
                 lanIpChecked = true;
-                if (cachedLanIp.empty())
-                    Log("Warning: $LAN_IP requested but no active LAN IPv4 adapter was found");
             }
             dstTarget = cachedLanIp;
         }
 
         if (dstTarget.empty() || !ResolveHostToIPv4(dstTarget, rule.dstAddr, rule.dstIp))
         {
-            Log("Line %d ignored (could not resolve target '%s')", lineNum, dstHostRaw.c_str());
-            continue;
+            outError = "Parse error in NucleusRedirector.txt on line " + std::to_string(lineNum) +
+                       ":\nCould not resolve target \"" + dstHostRaw + "\".";
+            return false;
         }
 
-        g_rules.push_back(rule);
-        Log("Rule #%zu: %s%s%s -> %s%s%s",
-            g_rules.size(),
-            rule.isWildcard ? "*" : "",
-            rule.srcHost.c_str(),
-            rule.srcPort ? (":" + std::to_string(rule.srcPort)).c_str() : "",
-            rule.dstIp.c_str(),
-            rule.dstPort ? (":" + std::to_string(rule.dstPort)).c_str() : "",
-            rule.isIp ? " [IP]" : (rule.isWildcard ? " [WILDCARD]" : " [DOMAIN]"));
+        parsed.push_back(rule);
     }
 
-    Log("Loaded %zu redirect rule(s) from %s", g_rules.size(), Narrow(g_configPath).c_str());
+    if (parsed.empty())
+    {
+        outError = "NucleusRedirector.txt has no redirection rules.";
+        return false;
+    }
+
+    g_rules = std::move(parsed);
+    Log("Loaded %zu rule(s) from %s", g_rules.size(), Narrow(g_configPath).c_str());
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -469,9 +481,6 @@ static bool DomainRuleMatchesHost(const RedirectRule& r, const std::string& host
 {
     if (r.isIp) return false;
     if (!r.isWildcard) return hostLower == r.srcHost;
-
-    // Wildcard "*.example.com" stored as ".example.com"
-    // Matches "sub.example.com" and "a.b.example.com"
     if (hostLower.size() <= r.srcHost.size()) return false;
     return hostLower.compare(hostLower.size() - r.srcHost.size(), r.srcHost.size(), r.srcHost) == 0;
 }
@@ -511,9 +520,6 @@ static uint32_t GetOrCreateSynthAddr(const std::string& hostLower)
     return addr;
 }
 
-// Returns true if the hostname should be redirected at DNS level.
-// outIp receives either the direct target IP (for simple portless rules)
-// or a synthetic 127.254.x.y IP (when port matching/rewriting is needed in socket hooks).
 static bool MatchDnsHost(const std::string& hostLower, std::string& outIp, bool& outIsSynth)
 {
     if (hostLower.empty()) return false;
@@ -588,14 +594,21 @@ static const RedirectRule* FindBestIpRule(uint32_t addrNetOrder, uint16_t portHo
     return fallback;
 }
 
-// Rewrites IPv4 (AF_INET) or IPv4-mapped IPv6 (AF_INET6 ::ffff:a.b.c.d) sockaddr if a rule matches.
-// Returns true if outStorage was populated with a rewritten address.
-static bool RewriteSockAddr(const char* apiName, const sockaddr* name, int namelen,
-                            sockaddr_storage& outStorage, int& outLen)
+struct RewriteInfo
 {
-    if (!name || namelen < (int)sizeof(sockaddr_in)) return false;
+    bool        rewritten = false;
+    bool        isRedirect = false; // false for port-mismatch passthrough
+    std::string from;
+    std::string to;
+};
+
+static RewriteInfo RewriteSockAddr(const sockaddr* name, int namelen,
+                                   sockaddr_storage& outStorage, int& outLen)
+{
+    RewriteInfo info;
+    if (!name || namelen < (int)sizeof(sockaddr_in)) return info;
     EnsureConfigReady();
-    if (g_rules.empty()) return false;
+    if (g_rules.empty()) return info;
 
     bool isMappedV6 = false;
     uint32_t origAddr = 0;
@@ -612,20 +625,18 @@ static bool RewriteSockAddr(const char* apiName, const sockaddr* name, int namel
         const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(name);
         const uint8_t* b = sin6->sin6_addr.u.Byte;
         static const uint8_t kV4MappedPrefix[12] = { 0,0,0,0,0,0,0,0,0,0,0xFF,0xFF };
-        if (memcmp(b, kV4MappedPrefix, 12) != 0) return false;
+        if (memcmp(b, kV4MappedPrefix, 12) != 0) return info;
         isMappedV6 = true;
         memcpy(&origAddr, b + 12, 4);
         origPort = ntohs(sin6->sin6_port);
     }
     else
     {
-        return false;
+        return info;
     }
 
     uint32_t newAddr = 0;
     uint16_t newPort = origPort;
-    bool shouldRewrite = false;
-    std::string logFrom;
 
     if (IsSynthAddr(origAddr))
     {
@@ -650,12 +661,13 @@ static bool RewriteSockAddr(const char* apiName, const sockaddr* name, int namel
             {
                 newAddr = rule->dstAddr;
                 newPort = rule->dstPort ? rule->dstPort : origPort;
-                shouldRewrite = true;
-                logFrom = host + ":" + std::to_string(origPort);
+                info.rewritten = true;
+                info.isRedirect = true;
+                info.from = host + ":" + std::to_string(origPort);
+                info.to = FormatIPv4(newAddr) + ":" + std::to_string(newPort);
             }
             else
             {
-                // Port-specific rule didn't match this port -> pass through to real IP
                 if (!hasReal)
                 {
                     std::string tmpIp;
@@ -676,8 +688,8 @@ static bool RewriteSockAddr(const char* apiName, const sockaddr* name, int namel
                 {
                     newAddr = realAddr;
                     newPort = origPort;
-                    shouldRewrite = true;
-                    logFrom = host + ":" + std::to_string(origPort) + " (passthrough)";
+                    info.rewritten = true;
+                    info.isRedirect = false;
                 }
             }
         }
@@ -689,12 +701,14 @@ static bool RewriteSockAddr(const char* apiName, const sockaddr* name, int namel
         {
             newAddr = rule->dstAddr;
             newPort = rule->dstPort ? rule->dstPort : origPort;
-            shouldRewrite = true;
-            logFrom = FormatIPv4(origAddr) + ":" + std::to_string(origPort);
+            info.rewritten = true;
+            info.isRedirect = true;
+            info.from = FormatIPv4(origAddr) + ":" + std::to_string(origPort);
+            info.to = FormatIPv4(newAddr) + ":" + std::to_string(newPort);
         }
     }
 
-    if (!shouldRewrite) return false;
+    if (!info.rewritten) return info;
 
     memset(&outStorage, 0, sizeof(outStorage));
     if (!isMappedV6)
@@ -714,8 +728,14 @@ static bool RewriteSockAddr(const char* apiName, const sockaddr* name, int namel
         outLen = sizeof(sockaddr_in6);
     }
 
-    Log("[%s] %s -> %s:%u", apiName, logFrom.c_str(), FormatIPv4(newAddr).c_str(), (unsigned)newPort);
-    return true;
+    return info;
+}
+
+static bool IsSocketCallSucceeded(int ret)
+{
+    if (ret != SOCKET_ERROR) return true;
+    int err = WSAGetLastError();
+    return err == WSAEWOULDBLOCK || err == WSA_IO_PENDING;
 }
 
 // ---------------------------------------------------------------------------
@@ -734,9 +754,10 @@ static INT WSAAPI Hk_GetAddrInfoW(PCWSTR node, PCWSTR svc, const ADDRINFOW* hint
             ADDRINFOW h = {};
             if (hints) { h.ai_flags = hints->ai_flags; h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
             h.ai_family = AF_INET;
-            Log("[GetAddrInfoW] %s -> %s%s", host.c_str(), targetIp.c_str(), isSynth ? " (port-aware)" : "");
             std::wstring wip = Widen(targetIp);
-            return o_GetAddrInfoW(wip.c_str(), svc, &h, res);
+            INT r = o_GetAddrInfoW(wip.c_str(), svc, &h, res);
+            if (r == 0 && !isSynth) LogRedirectOnce(host, targetIp);
+            return r;
         }
     }
     return o_GetAddrInfoW(node, svc, hints, res);
@@ -754,8 +775,9 @@ static INT WSAAPI Hk_getaddrinfo(PCSTR node, PCSTR svc, const ADDRINFOA* hints, 
             ADDRINFOA h = {};
             if (hints) { h.ai_flags = hints->ai_flags; h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
             h.ai_family = AF_INET;
-            Log("[getaddrinfo] %s -> %s%s", host.c_str(), targetIp.c_str(), isSynth ? " (port-aware)" : "");
-            return o_getaddrinfo(targetIp.c_str(), svc, &h, res);
+            INT r = o_getaddrinfo(targetIp.c_str(), svc, &h, res);
+            if (r == 0 && !isSynth) LogRedirectOnce(host, targetIp);
+            return r;
         }
     }
     return o_getaddrinfo(node, svc, hints, res);
@@ -775,9 +797,10 @@ static INT WSAAPI Hk_GetAddrInfoExW(PCWSTR name, PCWSTR svc, DWORD ns, LPGUID ns
             ADDRINFOEXW h = {};
             if (hints) { h.ai_flags = hints->ai_flags; h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
             h.ai_family = AF_INET;
-            Log("[GetAddrInfoExW] %s -> %s%s", host.c_str(), targetIp.c_str(), isSynth ? " (port-aware)" : "");
             std::wstring wip = Widen(targetIp);
-            return o_GetAddrInfoExW(wip.c_str(), svc, ns, nspId, &h, res, timeout, ov, cb, handle);
+            INT r = o_GetAddrInfoExW(wip.c_str(), svc, ns, nspId, &h, res, timeout, ov, cb, handle);
+            if ((r == 0 || r == WSA_IO_PENDING) && !isSynth) LogRedirectOnce(host, targetIp);
+            return r;
         }
     }
     return o_GetAddrInfoExW(name, svc, ns, nspId, hints, res, timeout, ov, cb, handle);
@@ -797,8 +820,9 @@ static INT WSAAPI Hk_GetAddrInfoExA(PCSTR name, PCSTR svc, DWORD ns, LPGUID nspI
             ADDRINFOEXA h = {};
             if (hints) { h.ai_flags = hints->ai_flags; h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
             h.ai_family = AF_INET;
-            Log("[GetAddrInfoExA] %s -> %s%s", host.c_str(), targetIp.c_str(), isSynth ? " (port-aware)" : "");
-            return o_GetAddrInfoExA(targetIp.c_str(), svc, ns, nspId, &h, res, timeout, ov, cb, handle);
+            INT r = o_GetAddrInfoExA(targetIp.c_str(), svc, ns, nspId, &h, res, timeout, ov, cb, handle);
+            if ((r == 0 || r == WSA_IO_PENDING) && !isSynth) LogRedirectOnce(host, targetIp);
+            return r;
         }
     }
     return o_GetAddrInfoExA(name, svc, ns, nspId, hints, res, timeout, ov, cb, handle);
@@ -813,8 +837,9 @@ static hostent* WSAAPI Hk_gethostbyname(const char* name)
         bool isSynth = false;
         if (MatchDnsHost(host, targetIp, isSynth))
         {
-            Log("[gethostbyname] %s -> %s%s", host.c_str(), targetIp.c_str(), isSynth ? " (port-aware)" : "");
-            return o_gethostbyname(targetIp.c_str());
+            hostent* r = o_gethostbyname(targetIp.c_str());
+            if (r != nullptr && !isSynth) LogRedirectOnce(host, targetIp);
+            return r;
         }
     }
     return o_gethostbyname(name);
@@ -828,8 +853,14 @@ static int WSAAPI Hk_connect(SOCKET s, const sockaddr* name, int namelen)
 {
     sockaddr_storage rewritten;
     int newLen = 0;
-    if (RewriteSockAddr("connect", name, namelen, rewritten, newLen))
-        return o_connect(s, reinterpret_cast<const sockaddr*>(&rewritten), newLen);
+    RewriteInfo info = RewriteSockAddr(name, namelen, rewritten, newLen);
+    if (info.rewritten)
+    {
+        int r = o_connect(s, reinterpret_cast<const sockaddr*>(&rewritten), newLen);
+        if (info.isRedirect && IsSocketCallSucceeded(r))
+            LogRedirectOnce(info.from, info.to);
+        return r;
+    }
     return o_connect(s, name, namelen);
 }
 
@@ -839,9 +870,15 @@ static int WSAAPI Hk_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
 {
     sockaddr_storage rewritten;
     int newLen = 0;
-    if (RewriteSockAddr("WSAConnect", name, namelen, rewritten, newLen))
-        return o_WSAConnect(s, reinterpret_cast<const sockaddr*>(&rewritten), newLen,
-                            lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+    RewriteInfo info = RewriteSockAddr(name, namelen, rewritten, newLen);
+    if (info.rewritten)
+    {
+        int r = o_WSAConnect(s, reinterpret_cast<const sockaddr*>(&rewritten), newLen,
+                             lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+        if (info.isRedirect && IsSocketCallSucceeded(r))
+            LogRedirectOnce(info.from, info.to);
+        return r;
+    }
     return o_WSAConnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
 }
 
@@ -850,8 +887,14 @@ static int WSAAPI Hk_sendto(SOCKET s, const char* buf, int len, int flags,
 {
     sockaddr_storage rewritten;
     int newLen = 0;
-    if (RewriteSockAddr("sendto", to, tolen, rewritten, newLen))
-        return o_sendto(s, buf, len, flags, reinterpret_cast<const sockaddr*>(&rewritten), newLen);
+    RewriteInfo info = RewriteSockAddr(to, tolen, rewritten, newLen);
+    if (info.rewritten)
+    {
+        int r = o_sendto(s, buf, len, flags, reinterpret_cast<const sockaddr*>(&rewritten), newLen);
+        if (info.isRedirect && IsSocketCallSucceeded(r))
+            LogRedirectOnce(info.from, info.to);
+        return r;
+    }
     return o_sendto(s, buf, len, flags, to, tolen);
 }
 
@@ -863,10 +906,16 @@ static int WSAAPI Hk_WSASendTo(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount
 {
     sockaddr_storage rewritten;
     int newLen = 0;
-    if (RewriteSockAddr("WSASendTo", lpTo, iTolen, rewritten, newLen))
-        return o_WSASendTo(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags,
-                           reinterpret_cast<const sockaddr*>(&rewritten), newLen,
-                           lpOverlapped, lpCompletionRoutine);
+    RewriteInfo info = RewriteSockAddr(lpTo, iTolen, rewritten, newLen);
+    if (info.rewritten)
+    {
+        int r = o_WSASendTo(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags,
+                            reinterpret_cast<const sockaddr*>(&rewritten), newLen,
+                            lpOverlapped, lpCompletionRoutine);
+        if (info.isRedirect && IsSocketCallSucceeded(r))
+            LogRedirectOnce(info.from, info.to);
+        return r;
+    }
     return o_WSASendTo(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags,
                        lpTo, iTolen, lpOverlapped, lpCompletionRoutine);
 }
@@ -879,7 +928,8 @@ template <typename T>
 static void Hook(const char* proc, LPVOID detour, T* original)
 {
     MH_STATUS s = MH_CreateHookApi(L"ws2_32", proc, detour, reinterpret_cast<LPVOID*>(original));
-    Log("Hook %-16s : %s", proc, MH_StatusToString(s));
+    if (s != MH_OK)
+        Log("Hook %-16s failed: %s", proc, MH_StatusToString(s));
 }
 
 static void InstallHooks()
@@ -893,21 +943,20 @@ static void InstallHooks()
         return;
     }
 
-    // DNS hooks
     Hook("GetAddrInfoW",   (LPVOID)&Hk_GetAddrInfoW,   &o_GetAddrInfoW);
     Hook("getaddrinfo",    (LPVOID)&Hk_getaddrinfo,    &o_getaddrinfo);
     Hook("GetAddrInfoExW", (LPVOID)&Hk_GetAddrInfoExW, &o_GetAddrInfoExW);
     Hook("GetAddrInfoExA", (LPVOID)&Hk_GetAddrInfoExA, &o_GetAddrInfoExA);
     Hook("gethostbyname",  (LPVOID)&Hk_gethostbyname,  &o_gethostbyname);
 
-    // Socket hooks
     Hook("connect",        (LPVOID)&Hk_connect,        &o_connect);
     Hook("WSAConnect",     (LPVOID)&Hk_WSAConnect,     &o_WSAConnect);
     Hook("sendto",         (LPVOID)&Hk_sendto,         &o_sendto);
     Hook("WSASendTo",      (LPVOID)&Hk_WSASendTo,      &o_WSASendTo);
 
     s = MH_EnableHook(MH_ALL_HOOKS);
-    Log("MH_EnableHook: %s", MH_StatusToString(s));
+    if (s != MH_OK)
+        Log("MH_EnableHook failed: %s", MH_StatusToString(s));
 }
 
 // ---------------------------------------------------------------------------
@@ -919,8 +968,13 @@ static DWORD WINAPI Worker(LPVOID)
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
-    LoadConfig();
+    std::string err;
+    bool ok = LoadConfig(err);
     SetEvent(g_configReady);
+
+    if (!ok)
+        ShowErrorPopup(err);
+
     return 0;
 }
 
@@ -946,6 +1000,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         g_configPath = g_asiDir + L"\\NucleusRedirector.txt";
         g_logPath    = g_asiDir + L"\\NucleusRedirector.log";
 
+        // Keep only the current run's log.
+        DeleteFileW(g_logPath.c_str());
+
         Log("==== Nucleus-Redirector loaded (%s) in %s ====",
 #ifdef _WIN64
             "x64",
@@ -956,7 +1013,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 
         g_configReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-        // Install hooks immediately so early lookups/connections don't escape.
         InstallHooks();
 
         HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);

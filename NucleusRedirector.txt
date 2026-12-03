@@ -1,28 +1,5 @@
-# NucleusRedirector.txt
-# Place this file in the same folder as NucleusRedirector.asi.
-# Format: source[:port]|target[:port]
-#
-# Use $LAN_IP (or $LOCAL_IP) as target to automatically resolve to this PC's active LAN IP.
-# Ports are optional on either side:
-#   - No ports: redirects all ports and preserves the original port.
-#   - Target port only: redirects all ports to the target port.
-#   - Both ports: redirects only matching source port to the target port.
-
-# Example: Photon / Luxon LAN redirection
-# ns.photonengine.com|$LAN_IP
-# ns.exitgames.com|$LAN_IP
-# ns.photonengine.io|$LAN_IP
-# ns.exitgames.io|$LAN_IP
-# ns.photonengine.cn|$LAN_IP
-
-# Example: Wildcard subdomain redirection
-# *.photonengine.com|$LAN_IP
-
-# Example: Domain or IP to localhost
-# google.com|127.0.0.1
-# 185.12.34.56|127.0.0.1
-
-# Example: Port remapping
-# api.mygame.com|127.0.0.1:8080
-# api.mygame.com:443|127.0.0.1:8443
-# 185.12.34.56:7777|127.0.0.1:7778
+ns.photonengine.com|$LAN_IP
+ns.exitgames.com|$LAN_IP
+ns.photonengine.io|$LAN_IP
+ns.exitgames.io|$LAN_IP
+ns.photonengine.cn|$LAN_IP

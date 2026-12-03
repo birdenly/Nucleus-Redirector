@@ -1,0 +1,99 @@
+name: Build Nucleus Redirector Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+    paths:
+      - '.github/workflows/build-release.yml'
+      - 'src/**'
+      - 'third_party/**'
+      - 'build.bat'
+      - 'NucleusRedirector.txt'
+  pull_request:
+    paths:
+      - '.github/workflows/build-release.yml'
+      - 'src/**'
+      - 'third_party/**'
+      - 'build.bat'
+      - 'NucleusRedirector.txt'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build x64 and x86 ASI plugins
+        run: |
+          cmd /c build.bat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release files
+        run: |
+          $stage = 'dist/stage'
+          New-Item -ItemType Directory -Path "$stage/x64", "$stage/x86" -Force | Out-Null
+
+          Copy-Item -LiteralPath 'bin/x64/NucleusRedirector.asi' -Destination "$stage/x64/NucleusRedirector.asi" -Force
+          Copy-Item -LiteralPath 'bin/x86/NucleusRedirector.asi' -Destination "$stage/x86/NucleusRedirector.asi" -Force
+          Copy-Item -LiteralPath 'NucleusRedirector.txt' -Destination "$stage/NucleusRedirector.txt" -Force
+
+          # Convenience named copies for direct download
+          Copy-Item -LiteralPath 'bin/x64/NucleusRedirector.asi' -Destination 'dist/NucleusRedirector64.asi' -Force
+          Copy-Item -LiteralPath 'bin/x86/NucleusRedirector.asi' -Destination 'dist/NucleusRedirector32.asi' -Force
+
+          $zipPath = 'dist/Nucleus-Redirector.zip'
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $hashes = @(
+            'dist/Nucleus-Redirector.zip',
+            'dist/NucleusRedirector64.asi',
+            'dist/NucleusRedirector32.asi'
+          ) | ForEach-Object {
+            $h = Get-FileHash -LiteralPath $_ -Algorithm SHA256
+            "$($h.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_)"
+          }
+          Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Value $hashes -Encoding UTF8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nucleus-Redirector
+          path: |
+            dist/Nucleus-Redirector.zip
+            dist/NucleusRedirector64.asi
+            dist/NucleusRedirector32.asi
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Nucleus Redirector {0}', github.ref_name) || 'Nucleus Redirector (Latest Build)' }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            dist/Nucleus-Redirector.zip
+            dist/NucleusRedirector64.asi
+            dist/NucleusRedirector32.asi
+            dist/SHA256SUMS.txt
+          body: ${{ startsWith(github.ref, 'refs/tags/') && '' || format('Automated build from commit `{0}` on `main`.', github.sha) }}
+          generate_release_notes: ${{ startsWith(github.ref, 'refs/tags/') }}
+          prerelease: false
