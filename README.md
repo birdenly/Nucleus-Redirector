@@ -24,7 +24,6 @@
 2. Place `NucleusRedirector.asi` and `NucleusRedirector.txt` alongside the main `.exe`.
 3. Install [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader):
    - Place the ASI Loader DLL in the same folder, renamed to a DLL loaded by the game (e.g. `dinput8.dll`, `dsound.dll`, etc.).
-   - Avoid `winhttp.dll` (BepInEx/Doorstop) or `version.dll` (MelonLoader) if using those mod loaders.
 
 ---
 
