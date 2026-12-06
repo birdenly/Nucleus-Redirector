@@ -1,35 +1,39 @@
 # Nucleus-Redirector
 
-**Nucleus-Redirector** is a generic ASI plugin to redirect domains, IPv4 addresses, and ports to local or remote servers via a simple text configuration file. Based on [Luxon-Helper](https://github.com/birdenly/Luxon-Helper), this project was created to provide a general-purpose, drag-and-drop network redirection solution for [Nucleus Co-op](https://github.com/SplitScreen-Me/splitscreenme-nucleus).
+Nucleus-Redirector is an ASI plugin for [Nucleus Co-op](https://github.com/SplitScreen-Me/splitscreenme-nucleus) or standalone use that redirects a game's domains, IP addresses, and ports to a local or custom server using a simple text file.
+
+Based on [Luxon-Helper](https://github.com/birdenly/Luxon-Helper).
+
+If you want to give a thanks: https://ko-fi.com/birden. No perks or help will be given to this, Ko-fi is actually for different non-AI projects I do.
 
 ---
 
-## Features
+## What It Does
 
-- **DNS Redirection:** Intercepts Winsock name resolution APIs (`GetAddrInfoW`, `getaddrinfo`, `GetAddrInfoExW`, `GetAddrInfoExA`, `gethostbyname`) via **MinHook**.
-- **IP & Port Redirection:** Intercepts Winsock socket APIs (`connect`, `WSAConnect`, `sendto`, `WSASendTo`) to support direct IPv4 rules, IPv4-mapped IPv6 sockets, and optional port remapping.
-- **Simple `.txt` Configuration:** Reads `NucleusRedirector.txt` from the same folder as the `.asi` plugin using strict `source[:port]|target[:port]` rules. Shows an error pop-up if the file is missing or has any syntax error.
-- **Wildcard Subdomains:** Supports wildcard rules like `*.photonengine.com|$LAN_IP`.
-- **Automatic LAN IP Token:** Use `$LAN_IP` (or `$LOCAL_IP`) as a target to automatically detect your active network adapter with a gateway.
-- **Secondary Process Filtering:** Automatically ignores crash reporter executables (`UnityCrashHandler*.exe`, `CrashReport*.exe`) to avoid redundant hooks and log spam.
-- **Clean Per-Run Logging:** Recreates `NucleusRedirector.log` on every launch and logs each successful redirection once (no duplicate spam).
+- **Domain & IP Redirection:** Redirects game connections from official domains or IPv4 addresses to your local machine or a custom server.
+- **Port Remapping:** Lets you forward all ports for a host or redirect only a specific port.
+- **Wildcard Support:** Supports wildcard rules like `*.photonengine.com|$LAN_IP` to match any subdomain.
+- **Automatic Local IP:** Use `$LAN_IP` (or `$LOCAL_IP`) as the target to automatically fill in your PC's active LAN IP address.
+- **Simple Rules File & Validation:** Reads rules from `NucleusRedirector.txt` next to the `.asi` and shows a pop-up if the file is missing or has a typo.
+- **Clean Logs:** Creates a fresh `NucleusRedirector.log` on every launch and logs each redirected address once.
 
 ---
 
-## Installation
+## How to Use
 
-1. Download the files at [releases](https://github.com/birdenly/Nucleus-Redirector/releases/tag/latest). Select the binary matching your game's architecture:
+1. Download `Nucleus-Redirector.zip` from the [Releases](../../releases) page.
+2. Pick the `.asi` file that matches your game:
    - 64-bit games: `x64\NucleusRedirector.asi`
    - 32-bit games: `x86\NucleusRedirector.asi`
-2. Place `NucleusRedirector.asi` and `NucleusRedirector.txt` alongside the main `.exe`.
-3. Install [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader):
-   - Place the ASI Loader DLL in the same folder, renamed to a DLL loaded by the game (e.g. `dinput8.dll`, `dsound.dll`, etc.).
+3. Copy `NucleusRedirector.asi` and `NucleusRedirector.txt` into the game's folder (next to the `.exe`).
+4. Install [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) in the same folder, renamed to a DLL the game loads (for example `dinput8.dll`, `dsound.dll`, or `winmm.dll`).
+5. Add your redirection rules to `NucleusRedirector.txt`.
 
 ---
 
 ## Configuration (`NucleusRedirector.txt`)
 
-Each non-empty line must follow `source[:port]|target[:port]` with no spaces or comments:
+Put one rule per line using `source[:port]|target[:port]` with no spaces or comments:
 
 ```txt
 google.com|127.0.0.1
@@ -41,23 +45,28 @@ api.mygame.com:443|127.0.0.1:8443
 185.12.34.56:7777|127.0.0.1:7778
 ```
 
-| Pattern | Behavior |
+| Rule Format | What it does |
 |---|---|
-| `host\|target` | Redirects all ports for `host` to `target`, preserving the original port. |
-| `host\|target:8080` | Redirects all ports for `host` to `target:8080`. |
-| `host:443\|target:8443` | Redirects only port `443` on `host` to `target:8443`; other ports pass through unchanged. |
-| `*.domain.com\|target` | Redirects any subdomain of `domain.com` to `target`. |
-| `$LAN_IP` / `$LOCAL_IP` | Resolves automatically to this PC's active LAN IPv4 address. |
+| `host\|target` | Redirects all connections for `host` to `target` using the same port. |
+| `host\|target:8080` | Redirects all connections for `host` to `target` on port `8080`. |
+| `host:443\|target:8443` | Redirects only port `443` on `host` to `target:8443` (other ports are untouched). |
+| `*.domain.com\|target` | Redirects any subdomain under `domain.com` to `target`. |
+| `$LAN_IP` / `$LOCAL_IP` | Automatically uses this PC's active LAN IPv4 address. |
 
 ---
 
 ## Building from Source
 
-Prerequisites:
-- Windows with Visual Studio 2019/2022/vNext (with C++ Desktop Development tools installed).
+Requires Windows and Visual Studio 2019/2022 with C++ Desktop Development tools.
 
-To build both `x64` and `x86` binaries:
 ```cmd
 build.bat
 ```
-Output binaries are generated in `bin\x64\NucleusRedirector.asi` and `bin\x86\NucleusRedirector.asi`.
+
+Outputs `bin\x64\NucleusRedirector.asi` and `bin\x86\NucleusRedirector.asi`.
+
+---
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE). Third-party libraries under `third_party/` keep their original licenses.
